@@ -1,6 +1,6 @@
 {
   "name": "smartids-inventaire-desktop",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "SmartIDS Inventaire - version Windows (Electron)",
   "main": "main.js",

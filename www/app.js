@@ -12,7 +12,7 @@
    journal (actions plus recentes que la derniere sauvegarde). */
 (function(){
 'use strict';
-var APP_VERSION = '1.4.0';
+var APP_VERSION = '1.4.1';
 var IC = window.InvCore;
 var $ = function(id){ return document.getElementById(id); };
 /* Compat vieux WebView (PDA) : NodeList n'a pas de .forEach avant Chrome 51 */
@@ -427,8 +427,26 @@ function setKbMode(manual){
   if(manual){ try{ el.blur(); }catch(e){} setTimeout(function(){ try{ el.focus(); }catch(e){} }, 50); }
   else { if(KBP && KBP.hide){ KBP.hide()['catch'](function(){}); } focusScan(); }
 }
-var scanBuf='', scanBufT=null;
+var scanBuf='', scanBufT=null, scanT0=0, scanTl=0;
 function bufReset(){ scanBuf=''; clearTimeout(scanBufT); }
+/* Douchette reglee en QWERTY sur un Windows AZERTY (reglage d'usine frequent) : la touche
+   physique "1" produit "&". Le code physique (e.code) reste "Digit1" : on retrouve le
+   chiffre. Les vrais chiffres (e.key deja numerique) ne sont pas touches. */
+function wedgeChar(e){
+  var ch=e.key;
+  if(e.code && /^Digit[0-9]$/.test(e.code) && !/^[0-9]$/.test(ch)) ch=e.code.charAt(5);
+  return ch;
+}
+/* Douchette SANS suffixe Entree : frappe "machine" (< 40 ms par caractere en moyenne)
+   suivie de 150 ms de silence = scan complet. Un humain tape bien plus lentement : dans
+   ce cas on attend Entree, et le tampon est vide au bout de 3 s. */
+function wedgeIdle(){
+  var n=scanBuf.length;
+  if(n>=4 && (scanTl-scanT0)/(n-1) <= 40){
+    var v=scanBuf; bufReset(); clearTimeout(inputT); $('scan').value=''; processScan(v); return;
+  }
+  scanBufT=setTimeout(function(){ bufReset(); $('scan').value=''; }, 2850);
+}
 function wedgeCapture(e){
   if(!S || kbManual) return;
   if($('screenScan').classList.contains('hide')) return;
@@ -443,8 +461,10 @@ function wedgeCapture(e){
     return;
   }
   if(e.key && e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey){
-    e.preventDefault(); scanBuf+=e.key; $('scan').value=scanBuf;
-    clearTimeout(scanBufT); scanBufT=setTimeout(function(){ bufReset(); $('scan').value=''; }, 3000);
+    e.preventDefault();
+    var now=Date.now(); if(!scanBuf) scanT0=now; scanTl=now;
+    scanBuf+=wedgeChar(e); $('scan').value=scanBuf;
+    clearTimeout(scanBufT); scanBufT=setTimeout(wedgeIdle, 150);
   }
 }
 document.addEventListener('keydown', wedgeCapture, true);

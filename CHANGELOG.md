@@ -4,6 +4,19 @@ Format : [SemVer](https://semver.org/lang/fr/). La version applicative est défi
 `www/app.js` (`APP_VERSION`) et `package.json`, et affichée dans l'app (en-tête, écran
 d'import, menu). Le `versionCode` Android est auto-incrémenté par la CI à chaque build AAB.
 
+## [1.4.1] — 2026-12-01
+
+### Corrigé (douchettes USB sous Windows)
+- **Douchette réglée en QWERTY sur un Windows AZERTY** : les chiffres arrivaient en
+  `&é"'(-è_çà` et chaque produit était compté « hors fichier ». Les chiffres sont
+  désormais reconnus d'après la touche physique (`KeyboardEvent.code`).
+- **Douchette sans suffixe Entrée** : une frappe « machine » (< 40 ms par caractère) suivie
+  de 150 ms de silence est traitée comme un scan complet (avant : perdue après 3 s).
+  Une frappe humaine lente n'est pas concernée.
+
+### Ajouté
+- Mode d'emploi PDF (`docs/mode-emploi.html`, généré par `docs/build-pdf.js`).
+
 ## [1.4.0] — 2026-12-01
 
 Revue de fiabilité avant un inventaire complet.
