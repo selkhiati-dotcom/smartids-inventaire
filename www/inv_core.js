@@ -103,11 +103,28 @@
     return { idx: idx, dups: uniq };
   }
 
+  /* Codes numeriques compares SANS zeros de tete : Excel supprime les zeros initiaux,
+     et un meme produit peut etre lu en UPC-A (12 chiffres) ou EAN-13 (0 + 12 chiffres).
+     Index secondaire construit a la demande, invalide par addUnknown. */
+  function stripZeros(code) { return /^\d+$/.test(code) ? code.replace(/^0+(?=\d)/, '') : ''; }
+  function lookupLoose(state, code) {
+    var k = stripZeros(code);
+    if (!k) return null;
+    if (!state._nz) {
+      state._nz = {};
+      state.index.forEach(function (rowsIdx, c) {
+        var kk = stripZeros(c);
+        if (kk && !state._nz.hasOwnProperty(kk)) state._nz[kk] = rowsIdx;
+      });
+    }
+    return state._nz.hasOwnProperty(k) ? state._nz[k] : null;
+  }
+
   function applyScan(state, rawCode, delta) {
     delta = (delta == null) ? 1 : delta;
     var code = normBarcode(rawCode);
     if (!code) return { status: 'empty', code: code };
-    var hit = state.index.get(code);
+    var hit = state.index.get(code) || lookupLoose(state, code);
     if (hit && hit.length) {
       var r = hit[0];
       state.counts[r] = (state.counts[r] || 0) + delta;
@@ -129,6 +146,7 @@
     var i = state.rows.length - 1;
     if (!state.index.has(code)) state.index.set(code, []);
     state.index.get(code).push(i);
+    state._nz = null;
     return i;
   }
 

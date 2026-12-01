@@ -12,7 +12,7 @@
    journal (actions plus recentes que la derniere sauvegarde). */
 (function(){
 'use strict';
-var APP_VERSION = '1.3.0';
+var APP_VERSION = '1.4.0';
 var IC = window.InvCore;
 var $ = function(id){ return document.getElementById(id); };
 /* Compat vieux WebView (PDA) : NodeList n'a pas de .forEach avant Chrome 51 */
@@ -39,7 +39,23 @@ var JOURNAL_FILE = 'journal.jsonl';
 var SETTINGS_FILE = 'settings.json';
 var DOCS_SUB = 'SmartIDS';
 var SNAP_SUB = 'SmartIDS/backups';
+var ARCH_SUB = 'SmartIDS/archives';
 var SNAP_EVERY_MS = 10*60*1000;
+
+/* ---------- Sante des sauvegardes : un echec d'ecriture n'est JAMAIS silencieux ----------
+   Bandeau orange tant qu'une ecriture (etat ou journal) echoue ; il disparait des que
+   les ecritures repassent. Les scans continuent d'etre comptes en memoire. */
+var saveFails = { etat:false, journal:false };
+function setSaveHealth(ok, what){
+  var was = saveFails.etat || saveFails.journal;
+  saveFails[what] = !ok;
+  var now = saveFails.etat || saveFails.journal;
+  if(now === was) return;
+  var el = document.getElementById('saveWarn');
+  if(!el) return;
+  if(now){ el.classList.remove('hide'); }
+  else { el.classList.add('hide'); try{ toast('Sauvegarde retablie'); }catch(e){} }
+}
 
 /* ---------- Reglages (persistes, independants de l'inventaire) ---------- */
 /* NB : l'ancien reglage scanMode (v1.1.4-1.2.1) a ete supprime — il rendait le scan
@@ -69,19 +85,26 @@ function settingsSave(){
 /* ---------- Journal (append immediat, rejoue au boot) ---------- */
 var jReady=false, jBuffer=[];
 function jWrite(data){
-  if(FS){ FS.appendFile({ path:JOURNAL_FILE, data:data, directory:DIR_DATA, encoding:ENC }).catch(function(){}); return; }
+  if(FS){ FS.appendFile({ path:JOURNAL_FILE, data:data, directory:DIR_DATA, encoding:ENC })
+      .then(function(){ setSaveHealth(true,'journal'); }, function(){ setSaveHealth(false,'journal'); }); return; }
   try{
     var arr=JSON.parse(localStorage.getItem('smartids_jrn')||'[]');
     data.split('\n').forEach(function(l){ l=l.trim(); if(l) arr.push(JSON.parse(l)); });
     if(arr.length>8000) arr=arr.slice(-8000);
     localStorage.setItem('smartids_jrn', JSON.stringify(arr));
-  }catch(e){}
+    setSaveHealth(true,'journal');
+  }catch(e){ setSaveHealth(false,'journal'); }
 }
+/* Chaque action recoit un NUMERO DE SEQUENCE (s) et l'identifiant de l'inventaire (i).
+   Le rejeu compare les sequences, pas l'horloge : un PDA dont l'heure se recale
+   (reseau, fuseau) ne peut plus faire "oublier" des scans au rejeu. */
 function jlog(e){
   e.t=Date.now();
+  if(S){ S.seq=(S.seq||0)+1; e.s=S.seq; e.i=S.invId||''; }
   if(!jReady){ jBuffer.push(e); return; }
   jWrite(JSON.stringify(e)+'\n');
 }
+function newInvId(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
 function journalRead(){
   if(FS){
     return FS.readFile({ path:JOURNAL_FILE, directory:DIR_DATA, encoding:ENC })
@@ -103,11 +126,19 @@ function jFlushBuffer(){
     jBuffer=[]; jWrite(data);
   }
 }
-/* Rejeu des actions plus recentes que la derniere sauvegarde complete. */
-function applyJournal(entries, after){
+/* Rejeu des actions plus recentes que la derniere sauvegarde complete (sv).
+   Par sequence si dispo ; sinon (journal d'une version < 1.4) par horodatage. */
+function isNewer(e, sv){
+  if(typeof e.s==='number' && typeof sv.seq==='number') return e.s > sv.seq;
+  return e.t > (sv.savedAt||0);
+}
+function applyJournal(entries, sv){
   var n=0;
   entries.forEach(function(e){
-    if(!e || !(e.t>after)) return;
+    if(!e) return;
+    if(e.i && S.invId && e.i!==S.invId) return;       /* journal d'un autre inventaire */
+    if(!isNewer(e, sv)) return;
+    if(typeof e.s==='number' && e.s>(S.seq||0)) S.seq=e.s;
     if(e.k==='add'){ var c=IC.normBarcode(e.c); if(c && !S.index.has(c)) IC.addUnknown(S,c,''); n++; }
     else if(e.k==='scan'){ var r=IC.applyScan(S,e.c,1); if(r.status==='ok'){ if(e.l) IC.setProductLocation(S,r.row,e.l); n++; } }
     else if(e.k==='cnt'){ if(e.r>=0 && e.r<S.counts.length){ S.counts[e.r]=Math.max(0,+e.q||0); n++; } }
@@ -137,29 +168,55 @@ function persistWrite(json, forceDocs){
           .then(function(){ return FS.writeFile({ path:DOCS_SUB+'/'+DATA_FILE, data:json, directory:DIR_DOCS, encoding:ENC }); })
           .catch(function(){});
       })
-      .catch(function(e){ try{ localStorage.setItem('smartids_inv_v1', json); }catch(_){} });
+      .then(function(){ return true; })
+      .catch(function(e){ try{ localStorage.setItem('smartids_inv_v1', json); }catch(_){} return false; });
   }
-  try{ localStorage.setItem('smartids_inv_v1', json); }catch(e){}
-  return Promise.resolve();
+  try{ localStorage.setItem('smartids_inv_v1', json); return Promise.resolve(true); }catch(e){ return Promise.resolve(false); }
 }
+function parseState(txt){ try{ var o=JSON.parse(typeof txt==='string'?txt:''); return (o && o.rows && o.rows.push) ? o : null; }catch(e){ return null; } }
 function tryRead(path, dir){
   return FS.readFile({ path:path, directory:dir, encoding:ENC })
-    .then(function(r){ try{ var o=JSON.parse(typeof r.data==='string'?r.data:''); return (o && o.rows) ? o : null; }catch(e){ return null; } })
+    .then(function(r){ return parseState(r.data); })
     .catch(function(){ return null; });
 }
+function lsState(){ try{ return parseState(localStorage.getItem('smartids_inv_v1')); }catch(e){ return null; } }
+/* Lecture : ordre de priorite principal -> new -> .bak -> copie Documents -> secours
+   interne, PUIS on prefere une copie plus avancee du MEME inventaire (meme invId,
+   sequence superieure) : ecriture interrompue entre 2 renommages, ou ecriture fichier
+   en echec rattrapee par le secours interne. */
 function persistRead(){
   if(FS){
-    return tryRead(DATA_FILE, DIR_DATA).then(function(o){ if(o) return { sv:o, src:'' };
-      return tryRead(NEW_FILE, DIR_DATA).then(function(o2){ if(o2) return { sv:o2, src:'ecriture interrompue recuperee' };
-        return tryRead(BAK_FILE, DIR_DATA).then(function(o3){ if(o3) return { sv:o3, src:'fichier de secours (.bak)' };
-          return tryRead(DOCS_SUB+'/'+DATA_FILE, DIR_DOCS).then(function(o4){ return o4 ? { sv:o4, src:'copie Documents' } : { sv:null }; });
-        });
-      });
+    return Promise.all([
+      tryRead(DATA_FILE, DIR_DATA), tryRead(NEW_FILE, DIR_DATA), tryRead(BAK_FILE, DIR_DATA),
+      tryRead(DOCS_SUB+'/'+DATA_FILE, DIR_DOCS)
+    ]).then(function(c){
+      var cands=[ [c[0],''], [c[1],'ecriture interrompue recuperee'], [c[2],'fichier de secours (.bak)'],
+                  [c[3],'copie Documents'], [lsState(),'sauvegarde de secours interne'] ];
+      var best=null, src='';
+      for(var k=0;k<cands.length;k++){ if(cands[k][0]){ best=cands[k][0]; src=cands[k][1]; break; } }
+      for(var j=0;j<cands.length;j++){
+        var o=cands[j][0];
+        if(o && best && o!==best && o.invId && o.invId===best.invId && (o.seq||0)>(best.seq||0)){ best=o; src=cands[j][1]; }
+      }
+      return { sv:best, src:src };
     });
   }
-  try{ var s=localStorage.getItem('smartids_inv_v1'); return Promise.resolve({ sv: s?JSON.parse(s):null }); }catch(e){ return Promise.resolve({ sv:null }); }
+  return Promise.resolve({ sv:lsState(), src:'' });
+}
+/* Archive horodatee AVANT tout effacement (Documents/SmartIDS/archives). */
+function archiveCurrent(){
+  if(!S) return Promise.resolve(true);
+  var json=JSON.stringify(stateForSave()), name='inventaire_'+fileTag()+'.json';
+  if(!FS){ try{ localStorage.setItem('smartids_archive_last', json); return Promise.resolve(true); }catch(e){ return Promise.resolve(false); } }
+  return FS.mkdir({ path:ARCH_SUB, directory:DIR_DOCS, recursive:true }).catch(function(){})
+    .then(function(){ return FS.writeFile({ path:ARCH_SUB+'/'+name, data:json, directory:DIR_DOCS, encoding:ENC }); })
+    .then(function(){ return true; }, function(){
+      return FS.writeFile({ path:'archive_'+name, data:json, directory:DIR_DATA, encoding:ENC })
+        .then(function(){ return true; }, function(){ return false; });
+    });
 }
 function persistClear(){
+  try{ localStorage.removeItem('smartids_inv_v1'); localStorage.setItem('smartids_jrn','[]'); }catch(e){}
   if(FS){
     return Promise.all([
       FS.deleteFile({ path:DATA_FILE, directory:DIR_DATA }).catch(function(){}),
@@ -169,7 +226,6 @@ function persistClear(){
       FS.deleteFile({ path:DOCS_SUB+'/'+DATA_FILE, directory:DIR_DOCS }).catch(function(){})
     ]);
   }
-  try{ localStorage.removeItem('smartids_inv_v1'); localStorage.setItem('smartids_jrn','[]'); }catch(e){}
   return Promise.resolve();
 }
 /* Instantane horodate visible par l'utilisateur (filet supplementaire). */
@@ -188,22 +244,32 @@ function snapshotMaybe(json){
 var S = null, undoStack = [], lastScan = {code:'', t:0};
 
 function stateForSave(){
-  return { ver:APP_VERSION, fileName:S.fileName, headers:S.headers, rows:S.rows, counts:S.counts,
+  return { ver:APP_VERSION, invId:S.invId, seq:S.seq||0, fileName:S.fileName, headers:S.headers, rows:S.rows, counts:S.counts,
     locations:S.locations, theo:S.theo||null, curLoc:S.curLoc, locationKey:S.locationKey,
     barcodeKey:S.barcodeKey, designationKey:S.designationKey, refKey:S.refKey,
     location:S.location, produitSource:S.produitSource, freeMode:!!S.freeMode,
-    operator:S.operator||'', savedAt:Date.now() };
+    operator:S.operator||'', createdAt:S.createdAt||0, savedAt:Date.now() };
 }
-var saveT=null, saving=false, again=false;
+var saveT=null, saving=false, again=false, saveStartedAt=0, saveTok=0;
 function saveSoon(){ clearTimeout(saveT); saveT=setTimeout(saveNow, 350); }
+/* Resout true si l'etat est ecrit dans le fichier. Garde-fou : si une ecriture ne
+   repond plus depuis 15 s (appel natif bloque), on n'attend plus indefiniment —
+   sans ca, plus aucune sauvegarde n'aurait lieu de toute la session. */
 function saveNow(forceDocs){
-  if(!S) return Promise.resolve();
-  if(saving){ again=true; return Promise.resolve(); }
-  saving=true;
+  if(!S) return Promise.resolve(true);
+  if(saving){
+    if(Date.now()-saveStartedAt<15000){ again=true; return Promise.resolve(true); }
+    setSaveHealth(false,'etat');
+  }
+  saving=true; saveStartedAt=Date.now();
+  var tok=++saveTok;
   var json=JSON.stringify(stateForSave());
-  return persistWrite(json, forceDocs).then(function(){
-    saving=false; snapshotMaybe(json);
+  return persistWrite(json, forceDocs).then(function(ok){
+    if(tok!==saveTok) return ok;
+    saving=false; setSaveHealth(ok,'etat');
+    if(ok) snapshotMaybe(json);
     if(again){ again=false; return saveNow(forceDocs); }
+    return ok;
   });
 }
 function flushSave(){ clearTimeout(saveT); return saveNow(true); }
@@ -216,7 +282,7 @@ function beep(kind){ try{ actx=actx||new (window.AudioContext||window.webkitAudi
   g.gain.value=.12; o.start(); o.stop(actx.currentTime+(kind==='err'?.22:.08)); }catch(e){} }
 function vibrate(ms){ try{ if(navigator.vibrate) navigator.vibrate(ms); }catch(e){} }
 var toastT=null;
-function toast(msg){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastT); toastT=setTimeout(function(){t.classList.remove('show');},1600); }
+function toast(msg, ms){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastT); toastT=setTimeout(function(){t.classList.remove('show');},ms||1600); }
 function todayTag(){ var d=new Date(); function p(n){return(n<10?'0':'')+n;} return d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'_'+p(d.getHours())+p(d.getMinutes()); }
 
 /* ---------- Lecture fichier produits ----------
@@ -231,10 +297,13 @@ function readAsBuffer(file){ return new Promise(function(res,rej){ var r=new Fil
 function readFile(file){ var name=(file.name||'').toLowerCase();
   if(/\.xlsx?$/.test(name)){ return readXlsx(file); }
   return readAsText(file).then(function(txt){ return IC.parseDelimited(txt); }); }
+/* SheetJS embarque dans l'app (vendor/) : l'import Excel marche HORS-LIGNE.
+   Le CDN ne sert plus que de secours. */
+function loadScript(src){ return new Promise(function(res){ var s=document.createElement('script'); s.src=src;
+  s.onload=function(){res(!!window.XLSX);}; s.onerror=function(){res(false);}; document.head.appendChild(s); }); }
 function ensureSheetJS(){ if(window.XLSX) return Promise.resolve(true);
-  return new Promise(function(res){ var s=document.createElement('script');
-    s.src='https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
-    s.onload=function(){res(!!window.XLSX);}; s.onerror=function(){res(false);}; document.head.appendChild(s); }); }
+  return loadScript('vendor/xlsx.full.min.js').then(function(ok){
+    return ok ? true : loadScript('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'); }); }
 function readXlsx(file){ return ensureSheetJS().then(function(okk){
     if(!okk) throw new Error('Excel indisponible hors-ligne - exporte en CSV (separateur ;) et recharge.');
     return readAsBuffer(file); }).then(function(buf){
@@ -280,14 +349,15 @@ function startFromParsed(){
   var op=getOperator(); if(op==null) return;
   var rows=parsed.rows.slice();
   var locs=rows.map(function(r){ return lk ? IC.normLoc(r[lk]) : ''; });
-  function seedQty(r){ if(!qk) return 0; var v=parseInt(String(r[qk]==null?'':r[qk]).replace(/[^0-9-]/g,''),10); return (isFinite(v)&&v>0)?v:0; }
+  /* "2.5" ou "2,5" -> 2 (l'ancien parseInt sur les seuls chiffres donnait 25 !) */
+  function seedQty(r){ if(!qk) return 0; var v=parseFloat(String(r[qk]==null?'':r[qk]).replace(',','.').replace(/[^0-9.\-]/g,'')); return (isFinite(v)&&v>0)?Math.floor(v):0; }
   function seedTheo(r){ if(!tk) return 0; var v=parseFloat(String(r[tk]==null?'':r[tk]).replace(',','.').replace(/[^0-9.\-]/g,'')); return isFinite(v)?v:0; }
   var counts=rows.map(seedQty);
   S={ fileName:(parsed._name||'inventaire'), headers:parsed.headers.slice(), rows:rows,
       counts:counts, locations:locs, theo:(tk?rows.map(seedTheo):null), curLoc:'',
       barcodeKey:bk, designationKey:dk, refKey:rk, locationKey:lk,
       location:$('mLoc').value.trim()||'WH/Stock', produitSource:$('mProdRef').checked?'ref':'barcode',
-      operator:op };
+      operator:op, invId:newInvId(), seq:0, createdAt:Date.now() };
   S.index=IC.buildIndex(S.rows,S.barcodeKey).idx; undoStack=[]; saveNow(); goScan();
   var seeded=counts.reduce(function(a,b){return a+b;},0);
   if(seeded>0) toast('Reprise : '+seeded+' unite(s) rechargee(s)');
@@ -297,7 +367,8 @@ function startFreeCount(){
   if(!confirm('Comptage libre : pas de fichier de reference, chaque code scanne est ajoute et compte. Continuer ?')) return;
   S={ fileName:'comptage_libre', headers:['Code-barres','Désignation'], rows:[], counts:[], locations:[], theo:null, curLoc:'',
       barcodeKey:'Code-barres', designationKey:'Désignation', refKey:'', locationKey:'',
-      location:'WH/Stock', produitSource:'barcode', freeMode:true, operator:op };
+      location:'WH/Stock', produitSource:'barcode', freeMode:true, operator:op,
+      invId:newInvId(), seq:0, createdAt:Date.now() };
   S.index=IC.buildIndex(S.rows,S.barcodeKey).idx; undoStack=[]; saveNow(); goScan();
   toast('Comptage libre demarre');
 }
@@ -305,7 +376,12 @@ function startFromSaved(sv){
   S={ fileName:sv.fileName, headers:sv.headers, rows:sv.rows, counts:sv.counts,
       locations:sv.locations||sv.rows.map(function(){return '';}), theo:sv.theo||null, curLoc:sv.curLoc||'',
       barcodeKey:sv.barcodeKey, designationKey:sv.designationKey, refKey:sv.refKey, locationKey:sv.locationKey||'',
-      location:sv.location, produitSource:sv.produitSource, freeMode:!!sv.freeMode, operator:sv.operator||'' };
+      location:sv.location, produitSource:sv.produitSource, freeMode:!!sv.freeMode, operator:sv.operator||'',
+      invId:sv.invId||newInvId(), seq:sv.seq||0, createdAt:sv.createdAt||0 };
+  /* tableaux paralleles toujours de meme longueur (fichier ancien / tronque) */
+  while(S.counts.length<S.rows.length) S.counts.push(0);
+  while(S.locations.length<S.rows.length) S.locations.push('');
+  if(S.theo) while(S.theo.length<S.rows.length) S.theo.push(0);
   S.index=IC.buildIndex(S.rows,S.barcodeKey).idx; undoStack=[]; recents=[]; goScan();
 }
 function goScan(){ $('screenImport').classList.add('hide'); $('screenScan').classList.remove('hide');
@@ -363,7 +439,7 @@ function wedgeCapture(e){
   if((tag==='input'||tag==='select'||tag==='textarea') && t.id!=='scan') return;
   if(!$('diag').classList.contains('hide')) return;
   if(e.key==='Enter'||e.key==='Tab'){
-    if(scanBuf){ e.preventDefault(); e.stopPropagation(); var v=scanBuf; bufReset(); $('scan').value=''; processScan(v); }
+    if(scanBuf){ e.preventDefault(); e.stopPropagation(); clearTimeout(inputT); var v=scanBuf; bufReset(); $('scan').value=''; processScan(v); }
     return;
   }
   if(e.key && e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey){
@@ -480,8 +556,10 @@ function saveCsv(name, csv){
     return FS.mkdir({ path:DOCS_SUB, directory:DIR_DOCS, recursive:true }).catch(function(){})
       .then(function(){ return FS.writeFile({ path:DOCS_SUB+'/'+name, data:csv, directory:DIR_DOCS, encoding:ENC }); })
       .then(function(){ return FS.getUri({ path:DOCS_SUB+'/'+name, directory:DIR_DOCS }).catch(function(){ return null; }); })
-      .then(function(u){ toast('Enregistre : Documents/'+DOCS_SUB+'/'+name);
-        if(ShareP && u && u.uri){ ShareP.share({ title:name, text:'Inventaire SmartIDS', url:u.uri }).catch(function(){}); } });
+      .then(function(u){ toast('Enregistre : Documents/'+DOCS_SUB+'/'+name, 5000);
+        if(window.SmartIDSDesktop && u && u.uri){ try{ window.SmartIDSDesktop.reveal(u.uri); }catch(e){} }
+        else if(ShareP && u && u.uri){ ShareP.share({ title:name, text:'Inventaire SmartIDS', url:u.uri }).catch(function(){}); } })
+      ['catch'](function(e){ alert('Export IMPOSSIBLE ('+((e&&e.message)||e)+'). Reessaie ; si ca persiste, utilise ☁ Sauvegarder.'); });
   }
   var blob=new Blob([csv],{type:'text/csv;charset=utf-8'}); var a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name;
   document.body.appendChild(a); a.click(); setTimeout(function(){URL.revokeObjectURL(a.href); a.remove();},800); return Promise.resolve();
@@ -565,8 +643,15 @@ function openSettings(){ applySettingsUI(); $('setOp').value = S ? (S.operator||
 function closeSettings(){ $('settings').classList.add('hide'); focusScan(); }
 
 /* ---------- Nouvel inventaire ---------- */
-function newInventory(){ if(!confirm('Demarrer un NOUVEL inventaire ? L inventaire en cours doit avoir ete exporte, il sera efface.')) return;
-  persistClear().then(function(){ S=null; undoStack=[]; $('screenScan').classList.add('hide'); $('screenImport').classList.remove('hide'); $('mapCard').classList.add('hide'); $('file').value=''; closeMenu(); toast('Pret pour un nouvel inventaire'); }); }
+/* L'inventaire en cours est TOUJOURS archive (Documents/SmartIDS/archives) avant
+   effacement : une fausse manip sur ce bouton ne peut plus faire perdre des jours de comptage. */
+function newInventory(){ if(!confirm('Demarrer un NOUVEL inventaire ? L inventaire en cours sera archive (Documents/SmartIDS/archives) puis efface de l ecran.')) return;
+  flushSave().then(archiveCurrent).then(function(ok){
+    if(!ok && !confirm('ATTENTION : l archive n a pas pu etre ecrite. Exporte d abord l inventaire (Export complet). Effacer quand meme ?')) return;
+    return persistClear().then(function(){ S=null; undoStack=[]; recents=[]; setSaveHealth(true,'etat'); setSaveHealth(true,'journal');
+      $('screenScan').classList.add('hide'); $('screenImport').classList.remove('hide'); $('mapCard').classList.add('hide'); $('file').value=''; closeMenu();
+      toast(ok?'Inventaire archive. Pret pour un nouvel inventaire':'Pret pour un nouvel inventaire'); });
+  }); }
 
 /* ---------- Evenements ---------- */
 $('file').addEventListener('change',function(e){ var f=e.target.files[0]; if(!f) return;
@@ -589,7 +674,9 @@ $('scan').addEventListener('change',function(){
 $('scan').addEventListener('input',function(){
   if(kbManual) return;
   var el=this, v=el.value;
-  if(!v || v===scanBuf) return;
+  /* Si des touches arrivent en meme temps (scanBuf non vide), c'est le chemin
+     "touches" qui traitera le code sur Entree : ne JAMAIS le traiter deux fois. */
+  if(!v || scanBuf) return;
   if(/[\r\n]/.test(v)){ clearTimeout(inputT); el.value=''; v=v.replace(/[\r\n]/g,' ').trim(); if(v) processScan(v.split(' ')[0]); return; }
   clearTimeout(inputT);
   inputT=setTimeout(function(){ var vv=el.value; el.value=''; if(vv.trim()) processScan(vv.trim()); }, 150);
@@ -680,11 +767,14 @@ if(AppP && AppP.addListener){ AppP.addListener('pause', function(){ flushSave();
     return persistRead();
   }).then(function(res){
     var sv=res && res.sv;
-    if(sv && sv.rows && sv.rows.length){
+    /* rows peut etre vide en comptage libre (aucun scan encore sauvegarde) : on reprend
+       quand meme, sinon le journal (les premiers scans) serait efface. */
+    if(sv && sv.rows && (sv.rows.length || sv.freeMode)){
       startFromSaved(sv);
       return journalRead().then(function(entries){
-        var replayed=applyJournal(entries, sv.savedAt||0);
-        return saveNow().then(function(){ return journalClear(); }).then(function(){
+        var replayed=applyJournal(entries, sv);
+        /* le journal n'est vide que si l'etat rejoue est bien ECRIT */
+        return saveNow(true).then(function(ok){ if(ok) return journalClear(); }).then(function(){
           jFlushBuffer();
           updateLocBar(); render();
           var n=S.counts.reduce(function(a,b){return a+(b||0);},0);

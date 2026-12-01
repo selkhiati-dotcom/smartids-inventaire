@@ -4,6 +4,40 @@ Format : [SemVer](https://semver.org/lang/fr/). La version applicative est défi
 `www/app.js` (`APP_VERSION`) et `package.json`, et affichée dans l'app (en-tête, écran
 d'import, menu). Le `versionCode` Android est auto-incrémenté par la CI à chaque build AAB.
 
+## [1.4.0] — 2026-12-01
+
+Revue de fiabilité avant un inventaire complet.
+
+### Corrigé
+- **Version Windows : la persistance fichier ne fonctionnait pas** (v1.3.0). Depuis
+  Electron 20 le preload est sandboxé et ne peut pas charger `fs` : le pont Filesystem ne
+  se chargeait pas et l'exe enregistrait dans le stockage du navigateur intégré. Correctif
+  `sandbox:false` + auto-test bloquant en CI. Un comptage fait avec l'exe 1.3.0 est
+  **récupéré automatiquement** au premier lancement de la 1.4.0.
+- **Rejeu du journal par numéro de séquence** (et non plus par horloge) : un PDA dont l'heure
+  se recale (réseau, fuseau) ne peut plus faire ignorer des scans lors d'une reprise après
+  plantage. Les actions sont aussi marquées de l'identifiant de l'inventaire.
+- **Reprise du comptage libre** avant tout scan sauvegardé : le journal n'est plus effacé.
+- Le journal n'est vidé au démarrage que si l'état rejoué a bien été **écrit**.
+- **Scan compté deux fois** possible avec un lecteur émettant touches ET insertion de texte :
+  le chemin « insertion » s'efface désormais derrière le chemin « touches ».
+- Reprise d'une colonne quantité décimale (« 2,5 ») : donnait 25, donne maintenant 2.
+- Un échec d'export n'est plus silencieux (message d'erreur).
+
+### Ajouté
+- **Bandeau « Sauvegarde fichier en échec »** (disque plein, droits…) : un échec d'écriture
+  n'est plus jamais silencieux ; il disparaît dès que les écritures repassent. Garde-fou si
+  un appel d'écriture natif ne répond plus (15 s).
+- **Lecture de la sauvegarde la plus avancée** au démarrage (principal / interrompue / .bak /
+  Documents / secours interne) pour un même inventaire.
+- **Archive automatique avant « Nouvel inventaire »** (`Documents/SmartIDS/archives`).
+- **Codes sans zéros de tête** : un UPC-A (12 chiffres), un EAN-13 commençant par 0 ou un
+  code dont Excel a supprimé les zéros retrouvent le bon produit (au lieu de « hors fichier »).
+- **Import Excel hors-ligne** : SheetJS embarqué (`www/vendor/`), le CDN n'est plus qu'un secours.
+- Windows : vrai dossier Documents (y compris redirigé OneDrive), écritures synchrones
+  (rien de perdu à la fermeture de la fenêtre), ouverture de l'Explorateur sur le fichier
+  exporté, une seule instance de l'application.
+
 ## [1.3.0] — 2026-07-10
 
 ### Ajouté

@@ -10,7 +10,9 @@ un moteur JavaScript déjà éprouvé par des tests.
   (parsing CSV/XLSX, normalisation code-barres dont notation scientifique Excel, comptage, undo,
   emplacements étagère/bac, exports Odoo). Toute modif doit préserver ces comportements.
   Ajouts v1.1 (non testés par la suite d'origine) : `buildGapRows`/`gapStats` (rapport d'écarts),
-  colonne `theo` dans `detectColumns`.
+  colonne `theo` dans `detectColumns`. v1.4 : `applyScan` retombe sur une correspondance SANS
+  zéros de tête (`lookupLoose`, index `_nz` invalidé par `addUnknown`) — UPC-A/EAN-13/Excel.
+  SheetJS est embarqué dans `www/vendor/` (import Excel hors-ligne).
 - **Persistance = vrai fichier local**, jamais le cache navigateur — exigence forte (des données
   ont été perdues quand l'app était ouverte depuis un mail = cache éphémère). Depuis la v1.1,
   schéma multi-couches dans `www/app.js` :
@@ -20,7 +22,13 @@ un moteur JavaScript déjà éprouvé par des tests.
      `inventaire.json`, l'ancien devient `inventaire.bak.json` ;
   3. copie visible `Documents/SmartIDS/inventaire.json` + instantanés 10 min
      `Documents/SmartIDS/backups/` ;
-  4. au boot, lecture en cascade : principal → new → bak → copie Documents, puis rejeu du journal.
+  4. au boot, lecture en cascade : principal → new → bak → copie Documents → secours interne
+     (localStorage), en préférant une copie du MÊME inventaire (`invId`) à `seq` supérieure,
+     puis rejeu du journal ; le journal n'est vidé que si l'état rejoué a bien été écrit.
+  Depuis la v1.4 : chaque entrée de journal porte `s` (séquence monotone, `S.seq`) et `i`
+  (`S.invId`) ; le rejeu compare les SÉQUENCES, jamais l'horloge (PDA qui se recale).
+  Tout échec d'écriture (état ou journal) affiche le bandeau `#saveWarn` (`setSaveHealth`).
+  « Nouvel inventaire » archive d'abord dans `Documents/SmartIDS/archives`.
   Ne JAMAIS affaiblir ce schéma (inventaires de plusieurs jours).
 - **Réglages** persistés dans `settings.json` (Directory.Data) : emplacements on/off, ajout auto
   des codes inconnus (défaut ON), dernier opérateur. Un **opérateur** (responsable du comptage)
@@ -63,7 +71,7 @@ un moteur JavaScript déjà éprouvé par des tests.
 | `resources/icon.png` | icône source 1024px (génère les icônes via `npx capacitor-assets generate`) |
 | `.github/workflows/build-apk.yml` | build APK debug (test) |
 | `.github/workflows/build-aab.yml` | build AAB signé pour Google Play Console |
-| `desktop/` | version Windows : wrapper Electron (main.js + preload.js qui émule `Capacitor.Plugins.Filesystem` sur fs Node — DATA→%APPDATA%\SmartIDS-Inventaire, DOCUMENTS→Documents). ATTENTION : pas de `prompt()` dans www/ (non supporté par Electron) |
+| `desktop/` | version Windows : wrapper Electron (main.js + preload.js qui émule `Capacitor.Plugins.Filesystem` sur fs Node, en SYNCHRONE — DATA→%APPDATA%\SmartIDS-Inventaire, DOCUMENTS→vrai dossier Documents). `sandbox:false` OBLIGATOIRE (sinon `fs` interdit dans le preload → plus de fichiers, bug de la v1.3.0) ; auto-test `SMARTIDS_SELFTEST=1` (+ `SMARTIDS_TEST_ROOT` pour des dossiers isolés) exécuté en CI. Pas de `prompt()` dans www/ (non supporté par Electron) |
 | `.github/workflows/build-exe.yml` | installateur Windows NSIS (artefact SmartIDS-EXE) |
 
 Le dossier natif `android/` n'est **pas** versionné : il est généré à la volée par
